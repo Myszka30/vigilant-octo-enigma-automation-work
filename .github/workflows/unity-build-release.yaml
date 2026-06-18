@@ -1,14 +1,64 @@
-name: Unity Test Build Release
+name: Unity Release
 
 on:
-  workflow_dispatch:
-  pull_request:
-    branches: [main]
   push:
-    branches: [main]
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Wersja release (np. v1.0.0)'
+        required: true
+        type: string
 
 jobs:
+  test:
+    name: "Tests (${{ matrix.testMode }})"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        testMode: [editmode, playmode]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Cache Library
+        uses: actions/cache@v4
+        with:
+          path: Library
+          key: Library-${{ matrix.testMode }}-${{ hashFiles('**/Packages/manifest.json') }}
+          restore-keys: |
+            Library-${{ matrix.testMode }}-
+            Library-
+
+      - name: Run ${{ matrix.testMode }} tests
+        uses: game-ci/unity-test-runner@v4
+        env:
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+        with:
+          unityVersion: ${{ vars.UNITY_VERSION }}
+          testMode: ${{ matrix.testMode }}
+          artifactsPath: test-results/${{ matrix.testMode }}
+          githubToken: ${{ secrets.GITHUB_TOKEN }}
+          checkName: "Test Results - ${{ matrix.testMode }}"
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results-${{ matrix.testMode }}
+          path: test-results/${{ matrix.testMode }}
+          retention-days: 14
+
   build:
+    name: Build (Windows x64)
+    needs: test
+    if: success()
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -20,8 +70,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: Library
-          key: Library-${{ hashFiles('**/Packages/manifest.json') }}
-          restore-keys: Library-
+          key: Library-build-${{ hashFiles('**/Packages/manifest.json') }}
+          restore-keys: |
+            Library-build-
+            Library-
 
       - name: Build project
         uses: game-ci/unity-builder@v4
@@ -30,51 +82,51 @@ jobs:
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
           UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
         with:
-          unityVersion: 6000.3.8f1
+          unityVersion: ${{ vars.UNITY_VERSION }}
           targetPlatform: StandaloneWindows64
           buildsPath: build
-          buildName: CI-Build
+          buildName: Release-Build
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Build-StandaloneWindows64
+          name: Build-StandaloneWindows64-release
           path: build/StandaloneWindows64
+          retention-days: 30
 
   release:
+    name: Publish GitHub Release
     needs: build
-    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.base_ref == 'main')
+    if: success()
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
         with:
-          name: Build-StandaloneWindows64
+          name: Build-StandaloneWindows64-release
           path: build/
 
-      - name: Zip build
-        run: zip -r CI-Build-Windows.zip build/
-
-      - name: Set release info
-        id: info
+      - name: Resolve version tag
+        id: version
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "tag=prerelease-pr-${{ github.event.pull_request.number }}" >> $GITHUB_OUTPUT
-            echo "name=Prerelease PR #${{ github.event.pull_request.number }}" >> $GITHUB_OUTPUT
-            echo "prerelease=true" >> $GITHUB_OUTPUT
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.version }}" >> $GITHUB_OUTPUT
           else
-            echo "tag=release-$(echo $GITHUB_SHA | cut -c1-7)" >> $GITHUB_OUTPUT
-            echo "name=Release $(echo $GITHUB_SHA | cut -c1-7)" >> $GITHUB_OUTPUT
-            echo "prerelease=false" >> $GITHUB_OUTPUT
+            echo "tag=${{ github.ref_name }}" >> $GITHUB_OUTPUT
           fi
 
-      - uses: softprops/action-gh-release@v2
+      - name: Zip build
+        run: zip -r "Release-${{ steps.version.outputs.tag }}-Windows.zip" build/
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.info.outputs.tag }}
-          name: ${{ steps.info.outputs.name }}
-          prerelease: ${{ steps.info.outputs.prerelease == 'true' }}
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: "Release ${{ steps.version.outputs.tag }}"
+          prerelease: false
           generate_release_notes: true
-          files: CI-Build-Windows.zip
+          files: "Release-${{ steps.version.outputs.tag }}-Windows.zip"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
